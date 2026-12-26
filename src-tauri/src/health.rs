@@ -19,6 +19,7 @@ pub struct HealthStatus {
     pub apple_expires_soon: bool, // <= 3 days
     pub apple_expired: bool,       // <= 0 days
     pub lastfm_ok: bool,
+    pub listenbrainz_ok: bool,
     pub worker_deployed: bool,
     pub worker_reachable: bool,
     pub worker_error: Option<String>,
@@ -33,6 +34,7 @@ pub async fn check_health() -> HealthStatus {
         apple_expires_soon: false,
         apple_expired: false,
         lastfm_ok: false,
+        listenbrainz_ok: false,
         worker_deployed: false,
         worker_reachable: false,
         worker_error: None,
@@ -62,9 +64,12 @@ pub async fn check_health() -> HealthStatus {
         }
     }
 
-    // 2. Last.fm session check
+    // 2. Scrobble target session checks
     if let Ok(Some(_)) = storage::load_lastfm_session() {
         status.lastfm_ok = true;
+    }
+    if let Ok(Some(_)) = storage::load_listenbrainz_token() {
+        status.listenbrainz_ok = true;
     }
 
     // 3. Cloudflare Worker status check

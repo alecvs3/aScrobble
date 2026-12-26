@@ -70,6 +70,135 @@ struct SessionInner {
     subscriber: i32,
 }
 
+#[derive(Debug, Deserialize)]
+struct ProxyHealthResponse {
+    ok: bool,
+    api_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProxySessionResponse {
+    session_key: String,
+    username: String,
+}
+
+/// Shared-key Last.fm auth flow backed by the aScrobble signing proxy.
+/// Fetches the public api_key from `{proxy_url}/health`, runs the same RFC 8252
+/// loopback redirect, and exchanges the token via `POST {proxy_url}/auth/session`.
+pub async fn start_proxy_auth_flow(
+    _app: &AppHandle,
+    proxy_url: String,
+) -> Result<LastfmSession> {
+    let base = proxy_url.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return Err(anyhow!("Last.fm proxy URL is empty"));
+    }
+
+    let client = reqwest::Client::new();
+    let health: ProxyHealthResponse = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .map_err(|e| anyhow!("Could not reach Last.fm auth proxy: {}", e))?
+        .error_for_status()
+        .map_err(|e| anyhow!("Last.fm auth proxy health check failed: {}", e))?
+        .json()
+        .await
+        .map_err(|e| anyhow!("Invalid Last.fm auth proxy response: {}", e))?;
+
+    if !health.ok || health.api_key.is_empty() {
+        return Err(anyhow!("Last.fm auth proxy is not ready"));
+    }
+
+    let _ = cancel_auth_flow().await;
+    let (tx, rx) = oneshot::channel::<TokenResult>();
+    *slot().lock().await = Some(tx);
+
+    let config = OauthConfig {
+        ports: None,
+        response: Some(CALLBACK_HTML.into()),
+    };
+
+    let port = start_with_config(config, |url: String| {
+        let parsed = match Url::parse(&url) {
+            Ok(u) => u,
+            Err(e) => {
+                let err = format!("Invalid callback URL: {e}");
+                tauri::async_runtime::spawn(async move {
+                    if let Some(s) = slot().lock().await.take() {
+                        let _ = s.send(Err(err));
+                    }
+                });
+                return;
+            }
+        };
+
+        let token = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "token")
+            .map(|(_, v)| v.into_owned());
+
+        tauri::async_runtime::spawn(async move {
+            if let Some(sender) = slot().lock().await.take() {
+                let _ = match token {
+                    Some(t) => sender.send(Ok(t)),
+                    None => sender.send(Err(
+                        "Last.fm redirected without a token. Did you click 'Yes, allow access'?"
+                            .into(),
+                    )),
+                };
+            }
+        });
+    })
+    .map_err(|e| anyhow!("Failed to start loopback server: {}", e))?;
+
+    let auth_url = format!(
+        "{}?api_key={}&cb=http://localhost:{}/",
+        LASTFM_AUTH_URL, health.api_key, port
+    );
+    open::that(&auth_url)
+        .map_err(|e| anyhow!("Failed to open browser: {}", e))?;
+
+    let token = tokio::time::timeout(Duration::from_secs(AUTH_TIMEOUT_SECS), rx)
+        .await
+        .map_err(|_| anyhow!("Last.fm auth timed out after 5 minutes"))?
+        .map_err(|_| anyhow!("Last.fm auth was cancelled"))?
+        .map_err(|e| anyhow!("{}", e))?;
+
+    let resp = client
+        .post(format!("{base}/auth/session"))
+        .json(&serde_json::json!({ "token": token }))
+        .send()
+        .await
+        .map_err(|e| anyhow!("Last.fm proxy session exchange failed: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!(
+            "Last.fm proxy /auth/session returned {}: {}",
+            status,
+            body
+        ));
+    }
+
+    let parsed: ProxySessionResponse = resp
+        .json()
+        .await
+        .map_err(|e| anyhow!("Failed to parse Last.fm proxy response: {}", e))?;
+
+    let session = LastfmSession {
+        session_key: parsed.session_key,
+        username: parsed.username,
+        api_key: String::new(),
+        shared_secret: String::new(),
+        proxy_url: Some(base),
+    };
+
+    storage::save_lastfm_session(&session)?;
+    Ok(session)
+}
+
 pub async fn start_auth_flow(
     _app: &AppHandle,
     api_key: String,
@@ -194,6 +323,7 @@ async fn exchange_token(
         username: parsed.session.name,
         api_key: api_key.to_string(),
         shared_secret: shared_secret.to_string(),
+        proxy_url: None,
     })
 }
 

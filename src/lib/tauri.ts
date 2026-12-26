@@ -42,8 +42,24 @@ export const lastfmStartAuth = (
 ): Promise<LastfmSession> =>
   invoke("lastfm_start_auth", { apiKey, sharedSecret });
 
+export const lastfmStartProxyAuth = (
+  proxyUrl: string
+): Promise<LastfmSession> =>
+  invoke("lastfm_start_proxy_auth", { proxyUrl });
+
 export const lastfmCancelAuth = (): Promise<void> =>
   invoke("lastfm_cancel_auth");
+
+export const lastfmClearSession = (): Promise<void> =>
+  invoke("lastfm_clear_session");
+
+// ---------- ListenBrainz ----------
+
+export const listenbrainzSaveToken = (token: string): Promise<string> =>
+  invoke("listenbrainz_save_token", { token });
+
+export const listenbrainzClearToken = (): Promise<void> =>
+  invoke("listenbrainz_clear_token");
 
 // ---------- Cloudflare ----------
 

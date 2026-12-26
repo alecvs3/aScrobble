@@ -85,32 +85,19 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: 'aScrobble ${{ github.ref_name }}'
           releaseBody: |
-            ## What's new in v1.1.4
+            ## What's new in v1.2.0
 
-            ### 📚 Songs played from your library are scrobbled
-            Apple Music keeps plays from your library in a separate list, and the worker only read the catalog list. Every song you played from your library was skipped. The worker now reads both lists. Switching over doesn't re-scrobble anything you've already heard.
+            ### 🎧 ListenBrainz as a standalone / first-class option (#7)
+            You can now pick **Last.fm**, **ListenBrainz**, or **both** right in the setup wizard. ListenBrainz tokens are validated and saved directly to your keychain, and the worker supports ListenBrainz-only scrobbling, outage recovery, and retries without requiring Last.fm credentials.
 
-            ### 🛟 Outage recovery
-            If the worker can't reach Apple Music for a while (an expired token, an outage), it finds where your saved history picks up again and backfills the plays it missed, with estimated timestamps. This works for gaps under 13 days, since Last.fm doesn't accept plays older than 14 days. The dashboard shows how recovery is going.
+            ### 🔑 One-click Last.fm auth proxy support
+            Added optional signing-proxy support (`proxy/` Cloudflare Worker) so users without a personal Last.fm API key can authorize Last.fm while keeping the app's `LASTFM_SHARED_SECRET` private. Power users can still expand **Use my own API key** anytime.
 
-            ### 🔁 No more lost scrobbles when Last.fm hiccups
-            Plays Last.fm doesn't confirm are queued with their original timestamps and resent on the next poll, instead of being dropped.
-
-            ### 🔐 Safer worker connection
-            The app now sends the worker's access key in a header instead of the URL, and manual polls, stats resets and status checks all go through the app. Apple token rotation goes through the worker first, so it also clears any cooldown and keeps the recovery checkpoint.
-
-            ### 🧰 Other fixes
-            - Removed the library play-count check. Apple rejects it, so it never worked and cost one extra request per poll.
-            - Changing the polling interval now reports an error if Cloudflare rejects it, instead of silently keeping the old schedule.
-            - Syncing the worker repairs its saved credentials when it no longer accepts the app's access key, and reports an error if the worker never confirms it's ready.
-            - Apple Music sign-in can't be opened twice, and closing its window cancels cleanly.
-            - Saved credentials are written atomically, and errors saving them are reported.
-            - New setting to turn off desktop notifications.
-            - Apple token expiry now counts the final partial day correctly.
-            - Removed a debug command that could copy your Apple tokens.
+            ### 🛠️ Fixed Apple Music outage recovery pagination (#6)
+            Fixed `Apple Music returned an invalid history continuation` when Apple Music returns sparse pages whose `next` offset advances by page size instead of returned item count, and prevented invalid continuation links from trapping the worker in an infinite recovery loop.
 
             ---
-            **After updating:** the dashboard asks you to sync your Cloudflare Worker. Click it once so the worker gets these fixes.
+            **After updating:** if you already have a worker deployed, sync your Cloudflare Worker from the dashboard so it picks up these fixes.
 
             See the assets below to download and install.
           releaseDraft: false

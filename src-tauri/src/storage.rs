@@ -24,6 +24,7 @@ const SERVICE: &str = "dev.ascrobble.app";
 // Distinct keys within keyring and fallback store
 const KEY_APPLE: &str = "apple-tokens";
 const KEY_LASTFM: &str = "lastfm-session";
+const KEY_LISTENBRAINZ: &str = "listenbrainz-token";
 const KEY_CF_TOKEN: &str = "cloudflare-token";
 const KEY_CF_OAUTH: &str = "cloudflare-oauth";
 const KEY_CF_ACCOUNT: &str = "cloudflare-account-id";
@@ -170,6 +171,24 @@ pub fn load_lastfm_session() -> Result<Option<LastfmSession>> {
     }
 }
 
+pub fn clear_lastfm_session() -> Result<()> {
+    delete_val(KEY_LASTFM)
+}
+
+// ---------- ListenBrainz ----------
+
+pub fn save_listenbrainz_token(token: &str) -> Result<()> {
+    write_val(KEY_LISTENBRAINZ, token)
+}
+
+pub fn load_listenbrainz_token() -> Result<Option<String>> {
+    read_val(KEY_LISTENBRAINZ)
+}
+
+pub fn clear_listenbrainz_token() -> Result<()> {
+    delete_val(KEY_LISTENBRAINZ)
+}
+
 // ---------- Cloudflare ----------
 
 pub fn save_cloudflare_token(token: &str) -> Result<()> {
@@ -243,6 +262,7 @@ pub fn load_worker_url() -> Result<Option<String>> {
 pub fn clear_all() -> Result<()> {
     delete_val(KEY_APPLE)?;
     delete_val(KEY_LASTFM)?;
+    delete_val(KEY_LISTENBRAINZ)?;
     delete_val(KEY_CF_TOKEN)?;
     delete_val(KEY_CF_OAUTH)?;
     delete_val(KEY_CF_ACCOUNT)?;

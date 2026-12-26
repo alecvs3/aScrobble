@@ -6,7 +6,7 @@ interface StepperProps {
 
 const STEPS: { id: WizardStep; label: string }[] = [
   { id: "apple", label: "Apple Music" },
-  { id: "lastfm", label: "Last.fm" },
+  { id: "lastfm", label: "Targets" },
   { id: "cloudflare", label: "Cloudflare" },
   { id: "deploy", label: "Deploy" },
 ];

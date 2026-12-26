@@ -143,7 +143,12 @@ export interface AppleHistoryRecovery {
   checked: number;
   matchLength: number;
   missing: AppleTrack[] | null;
-  reason?: "history ended" | "search limit reached" | "checkpoint was ambiguous" | "checkpoint was too short";
+  reason?:
+    | "history ended"
+    | "search limit reached"
+    | "checkpoint was ambiguous"
+    | "checkpoint was too short"
+    | "invalid continuation";
 }
 
 export interface HistoryCheckpoint {
@@ -160,22 +165,60 @@ export function historyTrackKey(artist: string, track: string): string {
   return JSON.stringify([normalize(artist), normalize(track)]);
 }
 
-function nextHistoryPage(url: URL, page: AppleApiResponse): URL | null {
+interface NextPageResult {
+  url: URL | null;
+  probingOffset: boolean;
+  invalidContinuation?: boolean;
+}
+
+function nextHistoryPage(url: URL, page: AppleApiResponse): NextPageResult {
   const offset = Number(url.searchParams.get("offset") ?? 0);
   if (!page.next) {
     // The web player endpoint has returned full pages without a next link.
-    return page.data.length === PAGE_SIZE ? historyUrl(offset + PAGE_SIZE) : null;
+    return page.data.length === PAGE_SIZE
+      ? { url: historyUrl(offset + PAGE_SIZE), probingOffset: true }
+      : { url: null, probingOffset: false };
   }
-  const next = new URL(page.next, url);
-  const nextOffset = Number(next.searchParams.get("offset"));
-  if (next.origin !== url.origin || next.pathname !== url.pathname ||
-      !Number.isSafeInteger(nextOffset) || nextOffset !== offset + page.data.length) {
-    throw new Error("Apple Music returned an invalid history continuation");
+  let next: URL;
+  try {
+    next = new URL(page.next, url);
+  } catch {
+    console.warn("Apple Music returned an unparseable history continuation", {
+      offset,
+      dataLength: page.data.length,
+      next: page.next,
+    });
+    return { url: null, probingOffset: false, invalidContinuation: true };
+  }
+  const rawNextOffset = next.searchParams.get("offset");
+  const nextOffset = rawNextOffset === null ? Number.NaN : Number(rawNextOffset);
+  if (
+    next.origin !== url.origin ||
+    next.pathname !== url.pathname ||
+    !Number.isSafeInteger(nextOffset) ||
+    nextOffset <= offset ||
+    nextOffset > offset + PAGE_SIZE
+  ) {
+    console.warn("Apple Music returned an invalid history continuation", {
+      offset,
+      dataLength: page.data.length,
+      next: page.next,
+      nextOffset,
+    });
+    return { url: null, probingOffset: false, invalidContinuation: true };
+  }
+  const skipped = nextOffset !== offset + page.data.length;
+  if (skipped) {
+    console.warn("Apple Music history continuation offset differed from page length", {
+      offset,
+      dataLength: page.data.length,
+      nextOffset,
+    });
   }
   // Keep the page size and both history lists if Apple's link drops them.
   next.searchParams.set("limit", String(PAGE_SIZE));
   next.searchParams.set("types", HISTORY_TYPES);
-  return next;
+  return { url: next, probingOffset: skipped };
 }
 
 export async function fetchRecoveryHistory(
@@ -205,6 +248,7 @@ export async function fetchRecoveryHistory(
   let matchIndex = -1;
   let ambiguous = repeatedCheckpoint;
   let probingOffset = false;
+  let invalidContinuation = false;
   let pagesWithTracks = 0;
 
   for (let page = 0; url && page < RECOVERY_PAGES; page++) {
@@ -240,8 +284,10 @@ export async function fetchRecoveryHistory(
 
     if (tracks.length >= POLL_PAGES * PAGE_SIZE &&
         (shortCheckpoint || ambiguous || matchIndex !== -1)) break;
-    url = nextHistoryPage(url, response);
-    probingOffset = !response.next;
+    const nextPage = nextHistoryPage(url, response);
+    url = nextPage.url;
+    probingOffset = nextPage.probingOffset;
+    invalidContinuation = Boolean(nextPage.invalidContinuation);
   }
 
   result.snapshot = tracks.slice(0, POLL_PAGES * PAGE_SIZE).filter((track) => track.id);
@@ -255,8 +301,13 @@ export async function fetchRecoveryHistory(
   }
   if (shortCheckpoint) result.reason = "checkpoint was too short";
   else if (ambiguous) result.reason = "checkpoint was ambiguous";
-  else if (matchIndex === -1) result.reason = url ? "search limit reached" : "history ended";
-  else result.missing = tracks.slice(0, newerThanCheckpoint(tracks, matchIndex, checkpoint.catalogOnly))
+  else if (matchIndex === -1) {
+    result.reason = invalidContinuation
+      ? "invalid continuation"
+      : url
+        ? "search limit reached"
+        : "history ended";
+  } else result.missing = tracks.slice(0, newerThanCheckpoint(tracks, matchIndex, checkpoint.catalogOnly))
     .filter((track) => track.id);
   return result;
 }

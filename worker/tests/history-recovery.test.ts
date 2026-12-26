@@ -245,4 +245,69 @@ describe("Apple Music outage recovery", () => {
     expect(saved().pending_history_recovery).toBeUndefined();
     expect(saved().stats.total_scrobbled).toBe(20);
   });
+
+  it("follows sparse Apple pages where next advances by page size instead of returned item count", async () => {
+    const checkpoint = tracks("saved", 8);
+    const { worker, env, saved } = await setup(checkpoint);
+    const page0 = tracks("missed", 28);
+    const page1 = [...tracks("missed-p2", 10), ...checkpoint];
+    const offsets: number[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const offset = Number(url.searchParams.get("offset"));
+      offsets.push(offset);
+      if (offset === 0) {
+        return Response.json({
+          data: page0.map((song) => ({
+            id: song.id,
+            type: "songs",
+            attributes: { name: song.name, artistName: song.artist, durationInMillis: song.duration_ms },
+          })),
+          // Apple returns 28 items but advances offset by PAGE_SIZE (30).
+          next: "/v1/me/recent/played/tracks?offset=30&limit=30",
+        });
+      }
+      if (offset === 30) {
+        return Response.json({
+          data: page1.map((song) => ({
+            id: song.id,
+            type: "songs",
+            attributes: { name: song.name, artistName: song.artist, durationInMillis: song.duration_ms },
+          })),
+        });
+      }
+      return Response.json({ data: [] });
+    });
+
+    expect(await worker.pollAndScrobble(env)).toMatchObject({ ok: true, detected: 38, accepted: 0 });
+    expect(offsets).toEqual([0, 30, 0]);
+    expect(saved().pending_history_recovery?.plays).toHaveLength(38);
+    expect(saved().apple_history_interrupted).toBeUndefined();
+  });
+
+  it("stops safely and resumes normal polling when Apple returns an invalid continuation link", async () => {
+    const checkpoint = tracks("saved", 8);
+    const { worker, env, saved } = await setup(checkpoint);
+    const page0 = tracks("current", 30);
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      expect(url.host).toBe("api.music.apple.com");
+      return Response.json({
+        data: page0.map((song) => ({
+          id: song.id,
+          type: "songs",
+          attributes: { name: song.name, artistName: song.artist, durationInMillis: song.duration_ms },
+        })),
+        next: "https://evil.example/v1/me/recent/played/tracks?offset=30",
+      });
+    });
+
+    expect(await worker.pollAndScrobble(env)).toMatchObject({ ok: true, detected: 0, accepted: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(saved().apple_history_interrupted).toBeUndefined();
+    expect(saved().previous_recent).toHaveLength(30);
+    expect(saved().history_recovery_notice).toContain("invalid continuation");
+  });
 });

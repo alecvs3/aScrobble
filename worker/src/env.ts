@@ -13,12 +13,14 @@ export interface Env {
   // KV: persistent ledger state AND rotatable Apple tokens
   ASCROBBLE_STATE: KVNamespace;
 
-  // Last.fm (from Last.fm API account + user auth)
-  LASTFM_API_KEY: string;
-  LASTFM_SHARED_SECRET: string;
-  LASTFM_SESSION_KEY: string;
+  // Last.fm (optional — omit all to run ListenBrainz-only; omit API key/secret
+  // and set LASTFM_PROXY_URL to use the shared signing proxy)
+  LASTFM_API_KEY?: string;
+  LASTFM_SHARED_SECRET?: string;
+  LASTFM_SESSION_KEY?: string;
+  LASTFM_PROXY_URL?: string;
 
-  // Optional: ListenBrainz user token for dual-target scrobbling
+  // Optional: ListenBrainz user token (standalone or dual-target scrobbling)
   LISTENBRAINZ_TOKEN?: string;
 
   // Optional: Discord/Slack webhook for push notifications

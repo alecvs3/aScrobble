@@ -1,0 +1,7 @@
+name = "ascrobble-lastfm-proxy"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+# Set secrets with Wrangler (never commit them):
+#   wrangler secret put LASTFM_API_KEY
+#   wrangler secret put LASTFM_SHARED_SECRET

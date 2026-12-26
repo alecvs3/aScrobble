@@ -44,6 +44,10 @@ export function DeployStep({ creds, onComplete, onBack }: DeployStepProps) {
         (input.lastfm as StoredCredentials["lastfm"] | undefined) ??
         (input.lastFm as StoredCredentials["lastfm"] | undefined) ??
         null,
+      listenbrainz_token:
+        (input.listenbrainz_token as string | null | undefined) ??
+        (input.listenbrainzToken as string | null | undefined) ??
+        null,
       cloudflare_oauth:
         (input.cloudflare_oauth as StoredCredentials["cloudflare_oauth"] | undefined) ??
         (input.cloudflareOauth as StoredCredentials["cloudflare_oauth"] | undefined) ??
@@ -73,7 +77,9 @@ export function DeployStep({ creds, onComplete, onBack }: DeployStepProps) {
   const [workerName, setWorkerName] = useState<string | null>(null);
   const [syncInfo, setSyncInfo] = useState<string | null>(null);
   const [pollInterval, setPollInterval] = useState(1);
-  const [listenbrainzToken, setListenbrainzToken] = useState("");
+  const [listenbrainzToken, setListenbrainzToken] = useState(
+    creds.listenbrainz_token ?? ""
+  );
   const [webhookUrl, setWebhookUrl] = useState("");
 
   const refreshFromStorage = async () => {
@@ -143,16 +149,18 @@ export function DeployStep({ creds, onComplete, onBack }: DeployStepProps) {
 
   const hasCloudflareAuth = !!(effectiveCreds.cloudflare_oauth || effectiveCreds.cloudflare_token);
   const hasCloudflareAccount = !!effectiveCreds.cloudflare_account_id;
+  const hasListenBrainz = !!(effectiveCreds.listenbrainz_token || listenbrainzToken.trim());
+  const hasTarget = !!effectiveCreds.lastfm || hasListenBrainz;
 
   const allReady =
     !!effectiveCreds.apple &&
-    !!effectiveCreds.lastfm &&
+    hasTarget &&
     hasCloudflareAuth &&
     hasCloudflareAccount;
 
   const missingItems = [
     !effectiveCreds.apple && "Apple Music tokens",
-    !effectiveCreds.lastfm && "Last.fm session",
+    !hasTarget && "Last.fm or ListenBrainz target",
     !hasCloudflareAuth && "Cloudflare API token or OAuth login",
     !hasCloudflareAccount && "Cloudflare account selection",
   ].filter(Boolean) as string[];
@@ -222,11 +230,17 @@ export function DeployStep({ creds, onComplete, onBack }: DeployStepProps) {
           <span className="check-icon">{effectiveCreds.apple ? "OK" : "X"}</span>
           <span>Apple Music tokens</span>
         </div>
-        <div className={`check-row ${effectiveCreds.lastfm ? "ok" : "missing"}`}>
-          <span className="check-icon">{effectiveCreds.lastfm ? "OK" : "X"}</span>
+        <div className={`check-row ${hasTarget ? "ok" : "missing"}`}>
+          <span className="check-icon">{hasTarget ? "OK" : "X"}</span>
           <span>
-            Last.fm session
-            {effectiveCreds.lastfm ? ` (${effectiveCreds.lastfm.username})` : ""}
+            Scrobbling target(s)
+            {effectiveCreds.lastfm && hasListenBrainz
+              ? ` (Last.fm: ${effectiveCreds.lastfm.username} + ListenBrainz)`
+              : effectiveCreds.lastfm
+                ? ` (Last.fm: ${effectiveCreds.lastfm.username})`
+                : hasListenBrainz
+                  ? " (ListenBrainz only)"
+                  : " — configure Last.fm or ListenBrainz"}
           </span>
         </div>
         <div className={`check-row ${hasCloudflareAuth ? "ok" : "missing"}`}>

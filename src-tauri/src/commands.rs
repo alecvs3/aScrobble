@@ -55,8 +55,12 @@ impl AppleTokens {
 pub struct LastfmSession {
     pub session_key: String,
     pub username: String,
+    #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
     pub shared_secret: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +81,7 @@ pub struct CloudflareOauth {
 pub struct StoredCredentials {
     pub apple: Option<AppleTokens>,
     pub lastfm: Option<LastfmSession>,
+    pub listenbrainz_token: Option<String>,
     pub cloudflare_oauth: Option<CloudflareOauth>,
     pub cloudflare_token: Option<String>,
     pub cloudflare_account_id: Option<String>,
@@ -191,8 +196,66 @@ pub async fn lastfm_start_auth(
 }
 
 #[tauri::command]
+pub async fn lastfm_start_proxy_auth(
+    app: AppHandle,
+    proxy_url: String,
+) -> Result<LastfmSession, String> {
+    auth::lastfm::start_proxy_auth_flow(&app, proxy_url)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 pub async fn lastfm_cancel_auth() -> Result<(), String> {
     auth::lastfm::cancel_auth_flow().await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn lastfm_clear_session() -> Result<(), String> {
+    storage::clear_lastfm_session().map_err(err)
+}
+
+// ---------- ListenBrainz ----------
+
+#[tauri::command]
+pub async fn listenbrainz_save_token(token: String) -> Result<String, String> {
+    let trimmed = token.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("ListenBrainz token cannot be empty".into());
+    }
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get("https://api.listenbrainz.org/1/validate-token")
+        .header("Authorization", format!("Token {}", trimmed))
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach ListenBrainz: {}", e))?;
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid ListenBrainz response: {}", e))?;
+
+    if !json.get("valid").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let msg = json
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Invalid ListenBrainz token");
+        return Err(msg.to_string());
+    }
+
+    storage::save_listenbrainz_token(&trimmed).map_err(err)?;
+    Ok(json
+        .get("user_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ListenBrainz user")
+        .to_string())
+}
+
+#[tauri::command]
+pub async fn listenbrainz_clear_token() -> Result<(), String> {
+    storage::clear_listenbrainz_token().map_err(err)
 }
 
 // ---------- Cloudflare ----------
@@ -268,15 +331,17 @@ pub fn cloudflare_template_url() -> String {
 pub async fn storage_get_all() -> Result<StoredCredentials, String> {
     let apple = storage::load_apple_tokens().map_err(err)?;
     let lastfm = storage::load_lastfm_session().map_err(err)?;
+    let listenbrainz_token = storage::load_listenbrainz_token().map_err(err)?;
     let cloudflare_oauth = storage::load_cloudflare_oauth().map_err(err)?;
     let cloudflare_token = storage::load_cloudflare_token().map_err(err)?;
     let cloudflare_account_id = storage::load_cloudflare_account_id().map_err(err)?;
 
     // Log what we loaded for debugging
     log::debug!(
-        "Loaded credentials: apple={}, lastfm={}, oauth={}, token={}, account_id={}",
+        "Loaded credentials: apple={}, lastfm={}, listenbrainz={}, oauth={}, token={}, account_id={}",
         apple.is_some(),
         lastfm.is_some(),
+        listenbrainz_token.is_some(),
         cloudflare_oauth.is_some(),
         cloudflare_token.is_some(),
         cloudflare_account_id.is_some()
@@ -285,6 +350,7 @@ pub async fn storage_get_all() -> Result<StoredCredentials, String> {
     Ok(StoredCredentials {
         apple,
         lastfm,
+        listenbrainz_token,
         cloudflare_oauth,
         cloudflare_token,
         cloudflare_account_id,

@@ -85,8 +85,16 @@ pub async fn deploy_full(
     let token = resolve_cloudflare_api_token().await?;
     let apple = storage::load_apple_tokens()?
         .ok_or_else(|| anyhow!("Apple tokens missing from keychain"))?;
-    let lastfm = storage::load_lastfm_session()?
-        .ok_or_else(|| anyhow!("Last.fm session missing from keychain"))?;
+    let lastfm = storage::load_lastfm_session()?;
+    let lb_token = listenbrainz_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| storage::load_listenbrainz_token().ok().flatten());
+    if lastfm.is_none() && lb_token.is_none() {
+        return Err(anyhow!(
+            "No scrobbling target configured. Connect Last.fm or add a ListenBrainz token."
+        ));
+    }
 
     let client = build_client();
 
@@ -121,9 +129,9 @@ pub async fn deploy_full(
         &client,
         &token,
         account_id,
-        &lastfm,
+        lastfm.as_ref(),
         &status_auth_key,
-        listenbrainz_token.as_deref(),
+        lb_token.as_deref(),
         webhook_url.as_deref(),
     )
     .await?;
@@ -550,29 +558,35 @@ async fn set_all_secrets(
     client: &reqwest::Client,
     token: &str,
     account_id: &str,
-    lastfm: &crate::commands::LastfmSession,
+    lastfm: Option<&crate::commands::LastfmSession>,
     status_auth_key: &str,
     listenbrainz_token: Option<&str>,
     webhook_url: Option<&str>,
 ) -> Result<()> {
     log::info!("Setting all worker secrets");
-    set_secret(client, token, account_id, "LASTFM_API_KEY", &lastfm.api_key).await?;
-    set_secret(
-        client,
-        token,
-        account_id,
-        "LASTFM_SHARED_SECRET",
-        &lastfm.shared_secret,
-    )
-    .await?;
-    set_secret(
-        client,
-        token,
-        account_id,
-        "LASTFM_SESSION_KEY",
-        &lastfm.session_key,
-    )
-    .await?;
+    if let Some(lfm) = lastfm {
+        if let Some(proxy_url) = lfm.proxy_url.as_deref().filter(|s| !s.is_empty()) {
+            set_secret(client, token, account_id, "LASTFM_PROXY_URL", proxy_url).await?;
+        } else {
+            set_secret(client, token, account_id, "LASTFM_API_KEY", &lfm.api_key).await?;
+            set_secret(
+                client,
+                token,
+                account_id,
+                "LASTFM_SHARED_SECRET",
+                &lfm.shared_secret,
+            )
+            .await?;
+        }
+        set_secret(
+            client,
+            token,
+            account_id,
+            "LASTFM_SESSION_KEY",
+            &lfm.session_key,
+        )
+        .await?;
+    }
     // Required by the TS worker to auth the /status and /trigger endpoints.
     // Without this secret the worker returns 401 on all non-health requests.
     set_secret(client, token, account_id, "STATUS_AUTH_KEY", status_auth_key).await?;
@@ -1035,9 +1049,23 @@ pub async fn redeploy_worker_script(app: &AppHandle) -> Result<()> {
         _ => existing_key.is_none(),
     };
     if repair_credentials {
-        let lastfm = storage::load_lastfm_session()?
-            .ok_or_else(|| anyhow!("Reconnect Last.fm in setup to restore the Worker's credentials."))?;
-        set_all_secrets(&client, &token, &account_id, &lastfm, &auth_key, None, None).await?;
+        let lastfm = storage::load_lastfm_session()?;
+        let lb_token = storage::load_listenbrainz_token()?;
+        if lastfm.is_none() && lb_token.is_none() {
+            return Err(anyhow!(
+                "Reconnect Last.fm or ListenBrainz in setup to restore the Worker's credentials."
+            ));
+        }
+        set_all_secrets(
+            &client,
+            &token,
+            &account_id,
+            lastfm.as_ref(),
+            &auth_key,
+            lb_token.as_deref(),
+            None,
+        )
+        .await?;
         storage::save_status_auth_key(&auth_key)?;
     }
     await_secret_propagation(&worker_url, &auth_key).await

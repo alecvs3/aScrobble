@@ -131,7 +131,13 @@ pub fn run() {
 
             // Last.fm
             commands::lastfm_start_auth,
+            commands::lastfm_start_proxy_auth,
             commands::lastfm_cancel_auth,
+            commands::lastfm_clear_session,
+
+            // ListenBrainz
+            commands::listenbrainz_save_token,
+            commands::listenbrainz_clear_token,
 
             // Cloudflare
             commands::cloudflare_validate_token,

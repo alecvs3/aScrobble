@@ -13,6 +13,7 @@ export interface LastfmSession {
   username: string;
   api_key: string;
   shared_secret: string;
+  proxy_url?: string | null;
 }
 
 export interface CloudflareAccount {
@@ -30,6 +31,7 @@ export interface CloudflareOauth {
 export interface StoredCredentials {
   apple: AppleTokens | null;
   lastfm: LastfmSession | null;
+  listenbrainz_token: string | null;
   cloudflare_oauth: CloudflareOauth | null;
   cloudflare_token: string | null;
   cloudflare_account_id: string | null;
@@ -100,6 +102,7 @@ export interface HealthStatus {
   apple_expires_soon: boolean;
   apple_expired: boolean;
   lastfm_ok: boolean;
+  listenbrainz_ok: boolean;
   worker_deployed: boolean;
   worker_reachable: boolean;
   worker_error: string | null;

@@ -81,16 +81,41 @@ function historyTrackKey(artist, track) {
 function nextHistoryPage(url, page) {
   const offset = Number(url.searchParams.get("offset") ?? 0);
   if (!page.next) {
-    return page.data.length === PAGE_SIZE ? historyUrl(offset + PAGE_SIZE) : null;
+    return page.data.length === PAGE_SIZE ? { url: historyUrl(offset + PAGE_SIZE), probingOffset: true } : { url: null, probingOffset: false };
   }
-  const next = new URL(page.next, url);
-  const nextOffset = Number(next.searchParams.get("offset"));
-  if (next.origin !== url.origin || next.pathname !== url.pathname || !Number.isSafeInteger(nextOffset) || nextOffset !== offset + page.data.length) {
-    throw new Error("Apple Music returned an invalid history continuation");
+  let next;
+  try {
+    next = new URL(page.next, url);
+  } catch {
+    console.warn("Apple Music returned an unparseable history continuation", {
+      offset,
+      dataLength: page.data.length,
+      next: page.next
+    });
+    return { url: null, probingOffset: false, invalidContinuation: true };
+  }
+  const rawNextOffset = next.searchParams.get("offset");
+  const nextOffset = rawNextOffset === null ? Number.NaN : Number(rawNextOffset);
+  if (next.origin !== url.origin || next.pathname !== url.pathname || !Number.isSafeInteger(nextOffset) || nextOffset <= offset || nextOffset > offset + PAGE_SIZE) {
+    console.warn("Apple Music returned an invalid history continuation", {
+      offset,
+      dataLength: page.data.length,
+      next: page.next,
+      nextOffset
+    });
+    return { url: null, probingOffset: false, invalidContinuation: true };
+  }
+  const skipped = nextOffset !== offset + page.data.length;
+  if (skipped) {
+    console.warn("Apple Music history continuation offset differed from page length", {
+      offset,
+      dataLength: page.data.length,
+      nextOffset
+    });
   }
   next.searchParams.set("limit", String(PAGE_SIZE));
   next.searchParams.set("types", HISTORY_TYPES);
-  return next;
+  return { url: next, probingOffset: skipped };
 }
 async function fetchRecoveryHistory(devToken, musicUserToken, checkpoint) {
   const metadata = checkpoint.identity === "track-metadata";
@@ -111,6 +136,7 @@ async function fetchRecoveryHistory(devToken, musicUserToken, checkpoint) {
   let matchIndex = -1;
   let ambiguous = repeatedCheckpoint;
   let probingOffset = false;
+  let invalidContinuation = false;
   let pagesWithTracks = 0;
   for (let page = 0; url && page < RECOVERY_PAGES; page++) {
     const response = await fetchHistoryPage(url, headers, probingOffset);
@@ -141,8 +167,10 @@ async function fetchRecoveryHistory(devToken, musicUserToken, checkpoint) {
       }
     }
     if (tracks.length >= POLL_PAGES * PAGE_SIZE && (shortCheckpoint || ambiguous || matchIndex !== -1)) break;
-    url = nextHistoryPage(url, response);
-    probingOffset = !response.next;
+    const nextPage = nextHistoryPage(url, response);
+    url = nextPage.url;
+    probingOffset = nextPage.probingOffset;
+    invalidContinuation = Boolean(nextPage.invalidContinuation);
   }
   result.snapshot = tracks.slice(0, POLL_PAGES * PAGE_SIZE).filter((track) => track.id);
   result.checked = tracks.length;
@@ -155,8 +183,9 @@ async function fetchRecoveryHistory(devToken, musicUserToken, checkpoint) {
   }
   if (shortCheckpoint) result.reason = "checkpoint was too short";
   else if (ambiguous) result.reason = "checkpoint was ambiguous";
-  else if (matchIndex === -1) result.reason = url ? "search limit reached" : "history ended";
-  else result.missing = tracks.slice(0, newerThanCheckpoint(tracks, matchIndex, checkpoint.catalogOnly)).filter((track) => track.id);
+  else if (matchIndex === -1) {
+    result.reason = invalidContinuation ? "invalid continuation" : url ? "search limit reached" : "history ended";
+  } else result.missing = tracks.slice(0, newerThanCheckpoint(tracks, matchIndex, checkpoint.catalogOnly)).filter((track) => track.id);
   return result;
 }
 function newerThanCheckpoint(tracks, matchIndex, catalogOnly) {
@@ -526,6 +555,92 @@ async function scrobbleBatch(plays, apiKey, sharedSecret, sessionKey) {
   }
   return result;
 }
+async function scrobbleBatchViaProxy(plays, proxyUrl, sessionKey) {
+  const result = { accepted: 0, acceptedIndexes: [], failedIndexes: [], ignored: 0, errors: 0 };
+  if (plays.length === 0) return result;
+  const endpoint = `${proxyUrl.replace(/\/+$/, "")}/scrobble`;
+  for (let chunkStart = 0; chunkStart < plays.length; chunkStart += LASTFM_BATCH_SIZE) {
+    const chunk = plays.slice(chunkStart, chunkStart + LASTFM_BATCH_SIZE);
+    const submittedIndexes = [];
+    const wirePlays = [];
+    chunk.forEach((play, i) => {
+      if (!play.artist || !play.track) {
+        result.ignored++;
+        return;
+      }
+      submittedIndexes.push(chunkStart + i);
+      wirePlays.push({
+        artist: play.artist,
+        track: play.track,
+        album: play.album,
+        timestamp: Math.floor(play.timestamp.getTime() / 1e3),
+        duration_ms: play.duration_ms
+      });
+    });
+    if (submittedIndexes.length === 0) continue;
+    let response;
+    try {
+      response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_key: sessionKey,
+          plays: wirePlays
+        })
+      });
+    } catch (e) {
+      console.error("Last.fm proxy HTTP error:", e);
+      result.errors += submittedIndexes.length;
+      result.failedIndexes.push(...submittedIndexes);
+      continue;
+    }
+    if (!response.ok) {
+      const text = await response.text();
+      console.error(`Last.fm proxy ${response.status}: ${text.slice(0, 300)}`);
+      result.errors += submittedIndexes.length;
+      result.failedIndexes.push(...submittedIndexes);
+      continue;
+    }
+    let json2;
+    try {
+      json2 = await response.json();
+    } catch {
+      console.error("Last.fm proxy non-JSON response");
+      result.errors += submittedIndexes.length;
+      result.failedIndexes.push(...submittedIndexes);
+      continue;
+    }
+    const accepted = Number(json2?.accepted);
+    const ignored = Number(json2?.ignored);
+    const errors = Number(json2?.errors ?? 0);
+    if (!Number.isInteger(accepted) || accepted < 0 || !Number.isInteger(ignored) || ignored < 0 || !Number.isInteger(errors) || errors < 0 || accepted + ignored + errors !== submittedIndexes.length) {
+      console.error("Last.fm proxy returned an unexpected scrobble receipt");
+      result.errors += submittedIndexes.length;
+      result.failedIndexes.push(...submittedIndexes);
+      continue;
+    }
+    result.accepted += accepted;
+    result.ignored += ignored;
+    result.errors += errors;
+    if (Array.isArray(json2.acceptedIndexes)) {
+      for (const localIndex of json2.acceptedIndexes) {
+        if (Number.isInteger(localIndex) && localIndex >= 0 && localIndex < submittedIndexes.length) {
+          result.acceptedIndexes.push(submittedIndexes[localIndex]);
+        }
+      }
+    }
+    if (Array.isArray(json2.failedIndexes)) {
+      for (const localIndex of json2.failedIndexes) {
+        if (Number.isInteger(localIndex) && localIndex >= 0 && localIndex < submittedIndexes.length) {
+          result.failedIndexes.push(submittedIndexes[localIndex]);
+        }
+      }
+    } else if (errors > 0 && accepted === 0 && ignored === 0) {
+      result.failedIndexes.push(...submittedIndexes);
+    }
+  }
+  return result;
+}
 
 // src/listenbrainz.ts
 var API_URL2 = "https://api.listenbrainz.org/1/submit-listens";
@@ -702,7 +817,26 @@ var KV_KEY_APPLE_USER_TOKEN = "apple_user_token";
 // src/scrobbler.ts
 var CB_ERROR_THRESHOLD = 5;
 var CB_BASE_COOLDOWN_MS = 30 * 60 * 1e3;
-var CB_INSTANT_TRIP_ERRORS = /* @__PURE__ */ new Set(["apple_token_expired", "apple_tokens_missing_in_kv"]);
+var CB_INSTANT_TRIP_ERRORS = /* @__PURE__ */ new Set([
+  "apple_token_expired",
+  "apple_tokens_missing_in_kv",
+  "no_scrobble_target_configured"
+]);
+function getLastfmMode(env) {
+  if (env.LASTFM_API_KEY && env.LASTFM_SHARED_SECRET && env.LASTFM_SESSION_KEY) {
+    return "direct";
+  }
+  if (env.LASTFM_PROXY_URL && env.LASTFM_SESSION_KEY) {
+    return "proxy";
+  }
+  return "none";
+}
+function submitToLastfm(env, mode, payload) {
+  if (mode === "proxy") {
+    return scrobbleBatchViaProxy(payload, env.LASTFM_PROXY_URL, env.LASTFM_SESSION_KEY);
+  }
+  return scrobbleBatch(payload, env.LASTFM_API_KEY, env.LASTFM_SHARED_SECRET, env.LASTFM_SESSION_KEY);
+}
 var CB_MAX_COOLDOWN_MS = 2 * 60 * 60 * 1e3;
 var HISTORY_GAP_MS = 45 * 60 * 1e3;
 var RECOVERY_WINDOW_MS = 13 * 24 * 60 * 60 * 1e3;
@@ -844,43 +978,68 @@ async function submitHistoryRecovery(env, ledger, pending, runTime, startedAt) {
     timestamp: new Date(play.timestamp_iso)
   }));
   const payload = plays.map(toPayload);
-  const result = await scrobbleBatch(payload, env.LASTFM_API_KEY, env.LASTFM_SHARED_SECRET, env.LASTFM_SESSION_KEY);
-  if (result.errors > 0) {
-    ledger.history_recovery_notice = retry ? `Last.fm still hasn\u2019t confirmed ${pending.plays.length} queued plays. They\u2019ll be retried.` : `Last.fm didn\u2019t confirm the latest recovery batch. ${pending.plays.length} plays are still queued for retry.`;
-    addLogEntry(ledger, "history_recovery_retry", ledger.history_recovery_notice, "warn");
-    return failRun(env, ledger, runTime, startedAt, "history_recovery_submit_failed");
+  const lastfmMode = getLastfmMode(env);
+  const hasListenBrainz = Boolean(env.LISTENBRAINZ_TOKEN);
+  if (lastfmMode === "none" && !hasListenBrainz) {
+    return failRun(env, ledger, runTime, startedAt, "no_scrobble_target_configured", true);
   }
-  if (env.LISTENBRAINZ_TOKEN && !retry) {
-    const listenBrainz = await submitBatch(payload, env.LISTENBRAINZ_TOKEN);
-    if (listenBrainz.errors > 0) {
-      addLogEntry(ledger, "listenbrainz_recovery_error", `ListenBrainz recovery batch had ${listenBrainz.errors} errors.`, "warn");
+  let primaryAccepted = 0;
+  let primaryIgnored = 0;
+  let primaryAcceptedIndexes = [];
+  let targetLabel = "Last.fm";
+  if (lastfmMode !== "none") {
+    const result = await submitToLastfm(env, lastfmMode, payload);
+    if (result.errors > 0) {
+      ledger.history_recovery_notice = retry ? `Last.fm still hasn\u2019t confirmed ${pending.plays.length} queued plays. They\u2019ll be retried.` : `Last.fm didn\u2019t confirm the latest recovery batch. ${pending.plays.length} plays are still queued for retry.`;
+      addLogEntry(ledger, "history_recovery_retry", ledger.history_recovery_notice, "warn");
+      return failRun(env, ledger, runTime, startedAt, "history_recovery_submit_failed");
     }
+    if (env.LISTENBRAINZ_TOKEN && !retry) {
+      const listenBrainz = await submitBatch(payload, env.LISTENBRAINZ_TOKEN);
+      if (listenBrainz.errors > 0) {
+        addLogEntry(ledger, "listenbrainz_recovery_error", `ListenBrainz recovery batch had ${listenBrainz.errors} errors.`, "warn");
+      }
+    }
+    primaryAccepted = result.accepted;
+    primaryIgnored = result.ignored;
+    primaryAcceptedIndexes = result.acceptedIndexes;
+  } else {
+    targetLabel = "ListenBrainz";
+    const lbResult = await submitBatch(payload, env.LISTENBRAINZ_TOKEN);
+    if (lbResult.errors > 0) {
+      ledger.history_recovery_notice = retry ? `ListenBrainz still hasn\u2019t confirmed ${pending.plays.length} queued plays. They\u2019ll be retried.` : `ListenBrainz didn\u2019t confirm the latest recovery batch. ${pending.plays.length} plays are still queued for retry.`;
+      addLogEntry(ledger, "history_recovery_retry", ledger.history_recovery_notice, "warn");
+      return failRun(env, ledger, runTime, startedAt, "history_recovery_submit_failed");
+    }
+    primaryAccepted = lbResult.accepted;
+    primaryIgnored = Math.max(0, batch.length - lbResult.accepted);
+    primaryAcceptedIndexes = plays.map((play, index) => play.track.artist && play.track.name ? index : -1).filter((index) => index >= 0);
   }
   pending.plays = pending.plays.slice(batch.length);
-  pending.accepted += result.accepted;
-  pending.ignored += result.ignored;
+  pending.accepted += primaryAccepted;
+  pending.ignored += primaryIgnored;
   const oldTotal = ledger.stats.total_scrobbled;
-  ledger.stats.total_scrobbled += result.accepted;
-  addRecentScrobbles(ledger, result.acceptedIndexes.map((index) => plays[index]));
+  ledger.stats.total_scrobbled += primaryAccepted;
+  addRecentScrobbles(ledger, primaryAcceptedIndexes.map((index) => plays[index]));
   resetCircuit(ledger);
   ledger.stats.last_error_message = null;
   ledger.stats.last_error_iso = null;
   ledger.last_save_iso = runTime.toISOString();
-  const count = `${pending.accepted} of ${pending.total} plays added to Last.fm`;
+  const count = `${pending.accepted} of ${pending.total} plays added to ${targetLabel}`;
   const ignored = pending.ignored > 0 ? `, ${pending.ignored} ignored` : "";
   if (pending.plays.length > 0) {
-    ledger.history_recovery_notice = retry ? `Resending plays Last.fm missed. ${count}, ${pending.plays.length} still queued.` : `Recovering Apple Music history. ${count}, ${pending.plays.length} still queued.`;
+    ledger.history_recovery_notice = retry ? `Resending plays ${targetLabel} missed. ${count}, ${pending.plays.length} still queued.` : `Recovering Apple Music history. ${count}, ${pending.plays.length} still queued.`;
   } else {
     ledger.pending_history_recovery = void 0;
-    ledger.history_recovery_notice = retry ? `Resent plays Last.fm missed. ${count}${ignored}.` : `Apple Music recovery finished. ${count}${ignored}. Timestamps are estimated.`;
+    ledger.history_recovery_notice = retry ? `Resent plays ${targetLabel} missed. ${count}${ignored}.` : `Apple Music recovery finished. ${count}${ignored}. Timestamps are estimated.`;
   }
   addLogEntry(ledger, "history_recovery_batch", ledger.history_recovery_notice, "success");
   await saveLedger(env.ASCROBBLE_STATE, ledger);
-  await notifySummary(env.NOTIFY_WEBHOOK_URL, result.accepted, 0, result.ignored);
+  await notifySummary(env.NOTIFY_WEBHOOK_URL, primaryAccepted, 0, primaryIgnored);
   if (Math.floor(oldTotal / 1e3) < Math.floor(ledger.stats.total_scrobbled / 1e3)) {
     await notifyMilestone(env.NOTIFY_WEBHOOK_URL, Math.floor(ledger.stats.total_scrobbled / 1e3) * 1e3);
   }
-  return { ...noPlays(startedAt), detected: batch.length, accepted: result.accepted, ignored: result.ignored };
+  return { ...noPlays(startedAt), detected: batch.length, accepted: primaryAccepted, ignored: primaryIgnored };
 }
 async function failRun(env, ledger, runTime, startedAt, errorMessage, instantTrip = false) {
   ledger.stats.total_errors += 1;
@@ -952,6 +1111,22 @@ async function pollAndScrobble(env, isManual = false) {
       elapsed_ms: Date.now() - startedAt,
       circuit_open: true
     };
+  }
+  const lastfmMode = getLastfmMode(env);
+  const lbEnabled = Boolean(env.LISTENBRAINZ_TOKEN);
+  if (lastfmMode === "none" && !lbEnabled) {
+    const msg = "no_scrobble_target_configured";
+    console.error(`${msg}: configure Last.fm credentials or LISTENBRAINZ_TOKEN`);
+    addLogEntry(ledger, "target_missing", "No scrobbling target configured (Last.fm or ListenBrainz) \u2014 circuit tripped", "error");
+    return failRun(
+      env,
+      ledger,
+      runTime,
+      startedAt,
+      msg,
+      /*instantTrip=*/
+      true
+    );
   }
   if (ledger.pending_history_recovery) {
     return submitHistoryRecovery(env, ledger, ledger.pending_history_recovery, runTime, startedAt);
@@ -1096,76 +1271,122 @@ async function pollAndScrobble(env, isManual = false) {
     );
   }
   const payload = timestamped.map(toPayload);
-  addLogEntry(ledger, "lastfm_submit_start", `Submitting ${payload.length} scrobble(s) to Last.fm...`, "info");
-  let lfmResult = await scrobbleBatch(
-    payload,
-    env.LASTFM_API_KEY,
-    env.LASTFM_SHARED_SECRET,
-    env.LASTFM_SESSION_KEY
-  );
-  if (lfmResult.errors > 0 && lfmResult.accepted === 0) {
-    console.warn(`Last.fm: all ${lfmResult.errors} tracks failed \u2014 retrying after 1 s`);
-    addLogEntry(ledger, "lastfm_submit_retry", `All ${lfmResult.errors} tracks failed \u2014 retrying in 1s...`, "warn");
-    await new Promise((r) => setTimeout(r, 1e3));
-    lfmResult = await scrobbleBatch(
-      payload,
-      env.LASTFM_API_KEY,
-      env.LASTFM_SHARED_SECRET,
-      env.LASTFM_SESSION_KEY
+  let primaryAccepted = 0;
+  let primaryIgnored = 0;
+  let primaryErrors = 0;
+  let primaryAcceptedIndexes = [];
+  let primaryErrorMessage;
+  if (lastfmMode !== "none") {
+    addLogEntry(ledger, "lastfm_submit_start", `Submitting ${payload.length} scrobble(s) to Last.fm${lastfmMode === "proxy" ? " (proxy)" : ""}...`, "info");
+    let lfmResult = await submitToLastfm(env, lastfmMode, payload);
+    if (lfmResult.errors > 0 && lfmResult.accepted === 0) {
+      console.warn(`Last.fm: all ${lfmResult.errors} tracks failed \u2014 retrying after 1 s`);
+      addLogEntry(ledger, "lastfm_submit_retry", `All ${lfmResult.errors} tracks failed \u2014 retrying in 1s...`, "warn");
+      await new Promise((r) => setTimeout(r, 1e3));
+      lfmResult = await submitToLastfm(env, lastfmMode, payload);
+    }
+    console.log(
+      `Last.fm: ${lfmResult.accepted} accepted, ${lfmResult.ignored} ignored, ${lfmResult.errors} errors`
     );
-  }
-  console.log(
-    `Last.fm: ${lfmResult.accepted} accepted, ${lfmResult.ignored} ignored, ${lfmResult.errors} errors`
-  );
-  addLogEntry(
-    ledger,
-    "lastfm_submit_done",
-    `Last.fm: ${lfmResult.accepted} accepted \xB7 ${lfmResult.ignored} ignored \xB7 ${lfmResult.errors} errors`,
-    lfmResult.accepted > 0 ? "success" : lfmResult.errors > 0 ? "error" : "info"
-  );
-  if (lfmResult.errors > 0 && lfmResult.accepted === 0) {
-    const msg = `lastfm_submit_failed (${lfmResult.errors} errors)`;
-    console.error(msg);
-    ledger.consecutive_errors = (ledger.consecutive_errors ?? 0) + 1;
-    addLogEntry(ledger, "circuit_error_count", `Consecutive errors: ${ledger.consecutive_errors}/${5}`, "warn");
-    if (ledger.consecutive_errors >= CB_ERROR_THRESHOLD) {
-      openCircuit(ledger, startedAt);
-      addLogEntry(ledger, "circuit_tripped", `Circuit breaker tripped after ${CB_ERROR_THRESHOLD} consecutive errors`, "error");
+    addLogEntry(
+      ledger,
+      "lastfm_submit_done",
+      `Last.fm: ${lfmResult.accepted} accepted \xB7 ${lfmResult.ignored} ignored \xB7 ${lfmResult.errors} errors`,
+      lfmResult.accepted > 0 ? "success" : lfmResult.errors > 0 ? "error" : "info"
+    );
+    if (lfmResult.errors > 0 && lfmResult.accepted === 0) {
+      const msg = `lastfm_submit_failed (${lfmResult.errors} errors)`;
+      console.error(msg);
+      ledger.consecutive_errors = (ledger.consecutive_errors ?? 0) + 1;
+      addLogEntry(ledger, "circuit_error_count", `Consecutive errors: ${ledger.consecutive_errors}/${CB_ERROR_THRESHOLD}`, "warn");
+      if (ledger.consecutive_errors >= CB_ERROR_THRESHOLD) {
+        openCircuit(ledger, startedAt);
+        addLogEntry(ledger, "circuit_tripped", `Circuit breaker tripped after ${CB_ERROR_THRESHOLD} consecutive errors`, "error");
+      }
+    }
+    const failedPlays = lfmResult.failedIndexes.map((index) => timestamped[index]);
+    if (failedPlays.length > 0) {
+      ledger.pending_history_recovery = {
+        plays: failedPlays.map((play) => ({
+          track: play.track,
+          timestamp_iso: play.timestamp.toISOString(),
+          kind: play.kind
+        })),
+        source: "retry",
+        total: failedPlays.length,
+        accepted: 0,
+        ignored: 0
+      };
+      ledger.history_recovery_notice = `Last.fm didn\u2019t confirm ${failedPlays.length} play(s). They\u2019re queued and will be resent.`;
+      addLogEntry(ledger, "lastfm_retry_queued", ledger.history_recovery_notice, "warn");
+    }
+    primaryAccepted = lfmResult.accepted;
+    primaryIgnored = lfmResult.ignored;
+    primaryErrors = lfmResult.errors;
+    primaryAcceptedIndexes = lfmResult.acceptedIndexes;
+    if (lfmResult.errors > 0) {
+      primaryErrorMessage = "Last.fm could not confirm every play in the poll.";
     }
   }
-  const failedPlays = lfmResult.failedIndexes.map((index) => timestamped[index]);
-  if (failedPlays.length > 0) {
-    ledger.pending_history_recovery = {
-      plays: failedPlays.map((play) => ({
-        track: play.track,
-        timestamp_iso: play.timestamp.toISOString(),
-        kind: play.kind
-      })),
-      source: "retry",
-      total: failedPlays.length,
-      accepted: 0,
-      ignored: 0
-    };
-    ledger.history_recovery_notice = `Last.fm didn\u2019t confirm ${failedPlays.length} play(s). They\u2019re queued and will be resent.`;
-    addLogEntry(ledger, "lastfm_retry_queued", ledger.history_recovery_notice, "warn");
-  }
-  if (env.LISTENBRAINZ_TOKEN) {
-    addLogEntry(ledger, "listenbrainz_submit", "Also submitting to ListenBrainz...", "info");
+  if (lbEnabled) {
+    addLogEntry(
+      ledger,
+      "listenbrainz_submit",
+      lastfmMode === "none" ? `Submitting ${payload.length} scrobble(s) to ListenBrainz...` : "Also submitting to ListenBrainz...",
+      "info"
+    );
     const lbResult = await submitBatch(payload, env.LISTENBRAINZ_TOKEN);
     console.log(
       `ListenBrainz: ${lbResult.accepted} accepted, ${lbResult.errors} errors`
     );
-    addLogEntry(ledger, "listenbrainz_done", `ListenBrainz: ${lbResult.accepted} accepted \xB7 ${lbResult.errors} errors`, lbResult.accepted > 0 ? "success" : "info");
+    addLogEntry(
+      ledger,
+      "listenbrainz_done",
+      `ListenBrainz: ${lbResult.accepted} accepted \xB7 ${lbResult.errors} errors`,
+      lbResult.accepted > 0 ? "success" : lbResult.errors > 0 ? "error" : "info"
+    );
+    if (lastfmMode === "none") {
+      if (lbResult.errors > 0 && lbResult.accepted === 0) {
+        const msg = `listenbrainz_submit_failed (${lbResult.errors} errors)`;
+        console.error(msg);
+        ledger.consecutive_errors = (ledger.consecutive_errors ?? 0) + 1;
+        addLogEntry(ledger, "circuit_error_count", `Consecutive errors: ${ledger.consecutive_errors}/${CB_ERROR_THRESHOLD}`, "warn");
+        if (ledger.consecutive_errors >= CB_ERROR_THRESHOLD) {
+          openCircuit(ledger, startedAt);
+          addLogEntry(ledger, "circuit_tripped", `Circuit breaker tripped after ${CB_ERROR_THRESHOLD} consecutive errors`, "error");
+        }
+        ledger.pending_history_recovery = {
+          plays: timestamped.map((play) => ({
+            track: play.track,
+            timestamp_iso: play.timestamp.toISOString(),
+            kind: play.kind
+          })),
+          source: "retry",
+          total: timestamped.length,
+          accepted: 0,
+          ignored: 0
+        };
+        ledger.history_recovery_notice = `ListenBrainz didn\u2019t confirm ${lbResult.errors} play(s). They\u2019re queued and will be resent.`;
+        addLogEntry(ledger, "listenbrainz_retry_queued", ledger.history_recovery_notice, "warn");
+      }
+      primaryAccepted = lbResult.accepted;
+      primaryIgnored = Math.max(0, payload.length - lbResult.accepted - lbResult.errors);
+      primaryErrors = lbResult.errors;
+      primaryAcceptedIndexes = lbResult.errors === 0 ? timestamped.map((play, index) => play.track.artist && play.track.name ? index : -1).filter((i) => i >= 0) : [];
+      if (lbResult.errors > 0) {
+        primaryErrorMessage = "ListenBrainz could not confirm every play in the poll.";
+      }
+    }
   }
   const repeatCount = timestamped.filter((p) => p.kind === "repeat").length;
   await notifySummary(
     env.NOTIFY_WEBHOOK_URL,
-    lfmResult.accepted,
+    primaryAccepted,
     repeatCount,
-    lfmResult.ignored
+    primaryIgnored
   );
   const oldTotal = ledger.stats.total_scrobbled;
-  const newTotal = oldTotal + lfmResult.accepted;
+  const newTotal = oldTotal + primaryAccepted;
   if (Math.floor(oldTotal / 1e3) < Math.floor(newTotal / 1e3)) {
     const milestone = Math.floor(newTotal / 1e3) * 1e3;
     await notifyMilestone(env.NOTIFY_WEBHOOK_URL, milestone);
@@ -1174,12 +1395,12 @@ async function pollAndScrobble(env, isManual = false) {
     const trackId = p.track.id;
     if (trackId) recordScrobbled(ledger, trackId, startedAt);
   }
-  addRecentScrobbles(ledger, lfmResult.acceptedIndexes.map((index) => timestamped[index]));
+  addRecentScrobbles(ledger, primaryAcceptedIndexes.map((index) => timestamped[index]));
   ledger.previous_recent = current;
   ledger.snapshot_poll_iso = runTime.toISOString();
   ledger.stats.total_scrobbled = newTotal;
   ledger.stats.last_success_iso = runTime.toISOString();
-  if (lfmResult.accepted > 0) {
+  if (primaryAccepted > 0) {
     ledger.stats.last_error_message = null;
     ledger.stats.last_error_iso = null;
   }
@@ -1187,17 +1408,17 @@ async function pollAndScrobble(env, isManual = false) {
   addLogEntry(
     ledger,
     "poll_complete",
-    `Run done in ${Date.now() - startedAt}ms \u2014 ${lfmResult.accepted} scrobbled, ${newTotal} total. Saving KV.`,
+    `Run done in ${Date.now() - startedAt}ms \u2014 ${primaryAccepted} scrobbled, ${newTotal} total. Saving KV.`,
     "success"
   );
   await saveLedger(env.ASCROBBLE_STATE, ledger);
   return {
-    ok: lfmResult.errors === 0,
+    ok: primaryErrors === 0,
     detected: deduped.length,
-    accepted: lfmResult.accepted,
-    ignored: lfmResult.ignored,
-    errors: lfmResult.errors,
-    error_message: lfmResult.errors > 0 ? "Last.fm could not confirm every play in the poll." : void 0,
+    accepted: primaryAccepted,
+    ignored: primaryIgnored,
+    errors: primaryErrors,
+    error_message: primaryErrorMessage,
     repeat_count: repeatCount,
     elapsed_ms: Date.now() - startedAt
   };

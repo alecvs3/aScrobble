@@ -27,7 +27,7 @@ function ReconfigureWarningModal({ onConfirm, onCancel }: { onConfirm: () => voi
           </p>
           <ul>
             <li>Apple Music authentication</li>
-            <li>Last.fm API credentials</li>
+            <li>Last.fm / ListenBrainz targets</li>
             <li>Cloudflare account setup</li>
           </ul>
           <p className="modal-hint">
@@ -158,7 +158,7 @@ export default function App() {
         if (
           (c.cloudflare_oauth || c.cloudflare_token) &&
           c.cloudflare_account_id &&
-          c.lastfm &&
+          (c.lastfm || c.listenbrainz_token) &&
           c.apple
         ) {
           setStep("dashboard");
@@ -281,6 +281,7 @@ export default function App() {
         {step === "lastfm" && (
           <LastfmStep
             existing={creds?.lastfm ?? null}
+            existingListenbrainzToken={creds?.listenbrainz_token ?? null}
             onComplete={async () => {
               const ok = await refreshCreds();
               if (!ok) return;
