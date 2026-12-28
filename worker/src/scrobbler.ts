@@ -25,7 +25,7 @@ import {
   type AppleHistoryRecovery,
   type HistoryCheckpoint,
 } from "./apple";
-import { detectPlays } from "./detect";
+import { detectPlays, plausibleBatch } from "./detect";
 import { assignTimestamps } from "./timestamps";
 import { LASTFM_BATCH_SIZE, scrobbleBatch, scrobbleBatchViaProxy, type LastfmResult } from "./lastfm";
 import { submitBatch as submitToListenBrainz } from "./listenbrainz";
@@ -41,6 +41,7 @@ import {
   addRecentScrobbles,
   addLogEntry,
   type LedgerData,
+  type RecentScrobble,
   type PendingHistoryRecovery,
 } from "./ledger";
 import { KV_KEY_APPLE_DEV_TOKEN, KV_KEY_APPLE_USER_TOKEN } from "./kv_keys";
@@ -214,6 +215,23 @@ function toPayload(play: DetectedPlay): ScrobblePayload {
   };
 }
 
+// Apple has no resume marker. Compare chronological candidates to the last
+// accepted play, even across worker restarts and library/catalog ID changes.
+function skipResumes(ledger: LedgerData, plays: DetectedPlay[]): DetectedPlay[] {
+  if (!plays.length) return plays;
+  // Each batch is prepended in chronological order, so index 0 can be older.
+  const last = ledger.recent_scrobbles.reduce<RecentScrobble | undefined>((latest, entry) =>
+    !latest || entry.timestamp_iso >= latest.timestamp_iso ? entry : latest, undefined);
+  let previous = last && historyTrackKey(last.artist, last.track);
+  return plays.filter(({ track }) => {
+    if (!track.artist || !track.name) return false;
+    const key = historyTrackKey(track.artist, track.name);
+    if (key === previous) return false;
+    previous = key;
+    return true;
+  });
+}
+
 async function stageHistoryRecovery(
   env: Env,
   ledger: LedgerData,
@@ -222,11 +240,12 @@ async function stageHistoryRecovery(
   runTime: Date,
   startedAt: number,
 ): Promise<RunSummary> {
-  const plays: DetectedPlay[] = (recovery.missing ?? [])
-    .filter((track) => track.artist && track.name)
-    .reverse()
+  const candidates: DetectedPlay[] = (recovery.missing ?? [])
+    .slice().reverse()
     .map((track) => ({ track, kind: "new" }));
 
+  const plays = skipResumes(ledger, candidates);
+  ledger.alternate_head = undefined;
   ledger.previous_recent = recovery.snapshot;
   ledger.library_history_since_iso ??= runTime.toISOString();
   ledger.snapshot_poll_iso = runTime.toISOString();
@@ -246,6 +265,9 @@ async function stageHistoryRecovery(
   } else if (!checkpoint.capturedAt ||
       startedAt - checkpoint.capturedAt.getTime() >= RECOVERY_WINDOW_MS) {
     ledger.history_recovery_notice = `Found ${plays.length} newer Apple Music entries. Their play dates are unavailable, and the checkpoint is outside Last.fm’s backfill window or lacks a date. Normal scrobbling has resumed.`;
+    addLogEntry(ledger, "history_recovery_preview", ledger.history_recovery_notice, "warn");
+  } else if (!plausibleBatch(plays.length, (startedAt - checkpoint.capturedAt.getTime()) / 1000)) {
+    ledger.history_recovery_notice = `Skipped ${plays.length} Apple Music entries because they exceed the elapsed time since the checkpoint.`;
     addLogEntry(ledger, "history_recovery_preview", ledger.history_recovery_notice, "warn");
   } else if (checkpoint.identity === "track-metadata") {
     ledger.history_recovery_notice = `Found ${plays.length} newer Apple Music entries by matching the scrobble log. The original Apple Music checkpoint is missing. Normal scrobbling has resumed.`;
@@ -564,6 +586,7 @@ export async function pollAndScrobble(env: Env, isManual = false): Promise<RunSu
     ? Math.max(0, Math.round((startedAt - lastRunTime.getTime()) / 1000))
     : 180;
   const prevState = {
+    alternateHead: ledger.alternate_head,
     stationaryIdle: ledger.stationary_idle ?? false,
     handledCount: ledger.handled_count ?? 1,
     position0ElapsedSec: ledger.position0_elapsed_sec ?? 0,
@@ -577,6 +600,18 @@ export async function pollAndScrobble(env: Env, isManual = false): Promise<RunSu
   }
   const comparable = upgradingSnapshot ? current.filter((track) => !track.library) : current;
   const detection = detectPlays(comparable, ledger.previous_recent, elapsedSeconds, prevState);
+  const alternate = detection.newState.alternateHead;
+  if (alternate) {
+    // Keep the good checkpoint so a temporary rollback and its restoration
+    // cannot both be counted as new plays.
+    if (alternate[0] !== ledger.alternate_head?.[0]) {
+      ledger.alternate_head = alternate;
+      addLogEntry(ledger, "history_guard", "Apple Music history changed without a reliable overlap. Keeping the last good snapshot.", "warn");
+      await saveLedger(env.ASCROBBLE_STATE, ledger);
+    }
+    return noPlays(startedAt);
+  }
+  ledger.alternate_head = undefined;
   const plays = detection.plays;
   ledger.stationary_idle = detection.newState.stationaryIdle;
   ledger.handled_count = detection.newState.handledCount;
@@ -584,8 +619,8 @@ export async function pollAndScrobble(env: Env, isManual = false): Promise<RunSu
 
   // ── 3b. Scrobble dedup guard ──────────────────────────────────────────────
   pruneDedup(ledger, startedAt);
-  const deduped = plays.filter((p) => {
-    const trackId = (p.track as any).id as string | undefined;
+  const candidates = plays.filter((p) => {
+    const trackId = p.track.id;
     if (!trackId) return true; // no ID → can't dedup, let it through
     if (isDuplicate(ledger, trackId, startedAt)) {
       console.warn(`Dedup guard: skipping "${p.track.name}" — already scrobbled in last 30s`);
@@ -595,6 +630,7 @@ export async function pollAndScrobble(env: Env, isManual = false): Promise<RunSu
     return true;
   });
 
+  const deduped = skipResumes(ledger, candidates);
   if (deduped.length === 0) {
     console.log("No new plays");
     ledger.previous_recent = current;
@@ -605,7 +641,7 @@ export async function pollAndScrobble(env: Env, isManual = false): Promise<RunSu
     // KV Quota Guard: save idle state to KV once every 5 minutes (or when scrobbles occur)
     // 288 idle writes/day + scrobbles = ~388 writes/day (WELL BELOW Cloudflare's 1,000/day free limit!)
     const lastSaveTime = ledger.last_save_iso ? new Date(ledger.last_save_iso).getTime() : 0;
-    const shouldSave = upgradingSnapshot || !ledger.last_save_iso ||
+    const shouldSave = plays.length > 0 || !!prevState.alternateHead || upgradingSnapshot || !ledger.last_save_iso ||
       (startedAt - lastSaveTime >= 5 * 60 * 1000);
 
     if (shouldSave) {
@@ -782,7 +818,7 @@ export async function pollAndScrobble(env: Env, isManual = false): Promise<RunSu
 
   // ── 8. Record scrobbled track IDs in dedup list ───────────────────────────
   for (const p of timestamped) {
-    const trackId = (p.track as any).id as string | undefined;
+    const trackId = p.track.id;
     if (trackId) recordScrobbled(ledger, trackId, startedAt);
   }
 
@@ -883,6 +919,7 @@ export async function clearCache(
 
   if (opts.clear_snapshot !== false) {
     ledger.previous_recent = [];
+    ledger.alternate_head = undefined;
     ledger.snapshot_poll_iso = undefined;
     ledger.apple_history_interrupted = false;
     ledger.pending_history_recovery = undefined;

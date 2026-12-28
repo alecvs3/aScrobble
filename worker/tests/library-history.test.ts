@@ -275,3 +275,100 @@ describe("plays Last.fm doesn't confirm", () => {
     expect(await worker.pollAndScrobble(env)).toMatchObject({ detected: 1, accepted: 1 });
   });
 });
+
+describe("history changes without new listens", () => {
+  const enabled = { library_history_since_iso: "2026-10-01T00:00:00Z" };
+  const previous = tracks("saved", 120);
+
+  it("does not replay a shortened feed or its restored head after a restart", async () => {
+    const { worker, env, saved } = await setup(previous, enabled);
+    let history = previous.slice(7, 67);
+    const calls = mockServices(() => history);
+    expect(await worker.pollAndScrobble(env)).toMatchObject({ detected: 0 });
+    expect(saved().previous_recent).toEqual(previous);
+
+    vi.resetModules();
+    const restarted = await import("../src/scrobbler");
+    history = previous;
+    vi.setSystemTime(new Date("2026-10-23T12:01:00Z"));
+    expect(await restarted.pollAndScrobble(env)).toMatchObject({ detected: 0 });
+    expect(calls.lastfm).toHaveLength(0);
+    expect(calls.listenbrainz).toBe(0);
+    expect(saved().alternate_head).toBeUndefined();
+
+    history = [track("fresh"), ...previous];
+    vi.setSystemTime(new Date("2026-10-23T12:02:00Z"));
+    expect(await restarted.pollAndScrobble(env)).toMatchObject({ accepted: 1 });
+    expect(submittedTracks(calls.lastfm[0])).toEqual(["fresh"]);
+  });
+
+  it("accepts new additions to a changed feed without replaying the feed", async () => {
+    const { worker, env } = await setup(previous, enabled);
+    let history = tracks("other", 120);
+    const calls = mockServices(() => history);
+    await worker.pollAndScrobble(env);
+    vi.setSystemTime(new Date("2026-10-23T12:01:00Z"));
+    history = [track("fresh"), ...history];
+    await worker.pollAndScrobble(env);
+    expect(calls.lastfm.map(submittedTracks)).toEqual([["fresh"]]);
+  });
+
+  it.each([false, true])("rejects 60 entries in one minute even with an overlap (recovery %s)", async interrupted => {
+    const { worker, env, saved } = await setup(previous, {
+      ...enabled, apple_history_interrupted: interrupted,
+    });
+    const calls = mockServices(() => [...tracks("burst", 60), ...previous]);
+    expect(await worker.pollAndScrobble(env)).toMatchObject({ accepted: 0 });
+    expect(saved().pending_history_recovery).toBeUndefined();
+    expect(calls.lastfm).toHaveLength(0);
+    expect(calls.listenbrainz).toBe(0);
+  });
+
+  it.each([false, true])("skips a resumed library copy after hours but keeps a later replay (recovery %s)", async interrupted => {
+    const { worker, env, saved } = await setup(previous, {
+      ...enabled, apple_history_interrupted: interrupted,
+      recent_scrobbles: ["before", "song"].map((name, index) => ({
+        artist: "artist", track: name, album: "Album", kind: "new",
+        timestamp_iso: `2026-10-23T04:0${index}:00.000Z`,
+      })),
+    });
+    const resumed = { ...track("i.copy"), name: " SONG " };
+    const history = [track("song"), track("between"), resumed, ...previous];
+    const calls = mockServices(() => history);
+    await worker.pollAndScrobble(env);
+    if (interrupted) {
+      expect(saved().pending_history_recovery?.plays).toHaveLength(2);
+      await worker.pollAndScrobble(env);
+    }
+    expect(calls.lastfm.map(submittedTracks)).toEqual([["between", "song"]]);
+    expect(saved().stats.total_scrobbled).toBe(2);
+  });
+
+  it("saves the new snapshot even when the only candidate is a resume", async () => {
+    const { worker, env, saved } = await setup(previous, {
+      ...enabled, last_save_iso: "2026-10-23T11:59:30Z",
+      recent_scrobbles: [{
+        artist: "Artist", track: "paused", album: "Album", kind: "new",
+        timestamp_iso: "2026-10-23T04:00:00.000Z",
+      }],
+    });
+    const calls = mockServices(() => [track("paused"), ...previous]);
+    expect(await worker.pollAndScrobble(env)).toMatchObject({ accepted: 0 });
+    expect(calls.lastfm).toHaveLength(0);
+    expect(calls.listenbrainz).toBe(0);
+    expect(saved().previous_recent[0].id).toBe("paused");
+  });
+
+  it("counts a catalog/library pair once and keeps a different artist with the same title", async () => {
+    const { worker, env } = await setup(previous, enabled);
+    const song = track("song");
+    const calls = mockServices(() => [
+      { ...song, id: "cover", artist: "Another artist" },
+      { ...song, library: true, id: "i.song" }, song, ...previous,
+    ]);
+    await worker.pollAndScrobble(env);
+    expect(calls.lastfm[0].get("artist[0]")).toBe("Artist");
+    expect(calls.lastfm[0].get("artist[1]")).toBe("Another artist");
+    expect(submittedTracks(calls.lastfm[0])).toHaveLength(2);
+  });
+});

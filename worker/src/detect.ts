@@ -1,39 +1,11 @@
-/**
- * New + repeat play detection.
- *
- * Ported from v1/apple_scrobbler/detect.py (v0.2 fixed version).
- *
- * Apple's recently-played list is ordered most-recent-first. By diffing
- * the current list against the previous poll, we identify what was played.
- *
- * ALGORITHM (v0.2):
- *
- * Two strategies, in order:
- *
- * 1. POSITION-SHIFT (primary): when the user plays K new things, the
- *    recent-played list is the previous list with K new entries prepended:
- *      current = [new_K, ..., new_2, new_1, prev_0, prev_1, ...]
- *    Find the smallest K such that current[K:] equals previous[:len(current)-K].
- *    The first K entries of current are the new plays. This handles the
- *    case where Apple's API returns DUPLICATE entries for repeat plays
- *    of the same track (e.g. you played X three times in a row → list
- *    shows [X, X, X, ...]).
- *
- * 2. POSITION-TRACK fallback: when no valid K is found (Apple reorganized
- *    the list — moved a replayed track up to position 0 instead of adding
- *    a new entry), fall back to per-track position comparison.
- *
- * LIMITATION (still): if you replay a track that's already at position 0
- * AND Apple chooses to overwrite-in-place rather than add a new entry,
- * we get zero signal. The only fix is library playCount tracking, which
- * would 10× our API call volume. Future enhancement.
- */
+import { historyTrackKey } from "./apple";
 import type { AppleTrack, DetectedPlay } from "./env";
 
 export interface DetectionState {
   stationaryIdle?: boolean;
   handledCount?: number;
   position0ElapsedSec?: number;
+  alternateHead?: string[];
 }
 
 export interface DetectionResult {
@@ -41,137 +13,73 @@ export interface DetectionResult {
   newState: DetectionState;
 }
 
+function trackKey(track: AppleTrack): string {
+  return track.artist && track.name ? historyTrackKey(track.artist, track.name) : track.id;
+}
+
+// A catalog song and its library copy can appear side by side in the merged feed.
+function distinctVersions(tracks: AppleTrack[]): AppleTrack[] {
+  return tracks.filter((track, i) => i === 0 ||
+    !!track.library === !!tracks[i - 1].library || trackKey(track) !== trackKey(tracks[i - 1]));
+}
+
+export function plausibleBatch(count: number, elapsedSeconds: number): boolean {
+  // Allow for a play already in progress and delayed updates from other devices.
+  return count <= Math.max(5, 1 + Math.floor(elapsedSeconds / 30));
+}
+
+// Apple lists newest first. A missing head can mean the response is stale, so
+// require a run of known tracks after any additions. A replay may move to the
+// front instead of also appearing at its old position.
+function prefixLength(current: string[], previous: string[], elapsed: number): number | null {
+  const n = current.indexOf(previous[0]);
+  if (n < 0 || !plausibleBatch(n, elapsed)) return null;
+  if (n === 0) return 0;
+  const matches = (keys: string[]) => keys.slice(0, 5).every((key, i) => current[n + i] === key);
+  const moved = new Set(current.slice(0, n));
+  return matches(previous) || matches(previous.filter(key => !moved.has(key))) ? n : null;
+}
+
 export function detectPlays(
   current: AppleTrack[],
   previous: AppleTrack[],
-  _elapsedSeconds: number = 180,
-  prevState: DetectionState = {}
+  elapsedSeconds = 180,
+  prevState: DetectionState = {},
 ): DetectionResult {
-  // First run: return everything in chronological order, all as "new"
-  if (previous.length === 0) {
-    const plays = [...current].reverse().map((track) => ({ track, kind: "new" as const }));
-    return {
-      plays,
-      newState: { stationaryIdle: false, handledCount: 1, position0ElapsedSec: 0 }
-    };
+  const tracks = distinctVersions(current);
+  const keys = tracks.map(trackKey);
+  const saved = distinctVersions(previous).map(trackKey);
+  const newState = { stationaryIdle: false, handledCount: 1, position0ElapsedSec: 0 };
+  let count = saved.length ? prefixLength(keys, saved, elapsedSeconds) : tracks.length;
+
+  if (count === null && prevState.alternateHead) {
+    // A changed feed may persist. Accept only additions to that feed that
+    // weren't in the saved snapshot, never the changed feed itself.
+    const added = prefixLength(keys, prevState.alternateHead, elapsedSeconds);
+    if (added && keys.slice(0, added).every(key => !saved.includes(key))) count = added;
   }
-
-  // Strategy 1: Position-Shift matching (K > 0)
-  const k = findShift(current, previous);
-  if (k !== null && k > 0) {
-    const newPlays: DetectedPlay[] = [];
-    for (let i = 0; i < k; i++) {
-      newPlays.push({ track: current[i], kind: "new" as const });
-    }
-    return {
-      plays: newPlays.reverse(),
-      newState: { stationaryIdle: false, handledCount: 1, position0ElapsedSec: 0 }
-    };
+  if (count === null) {
+    return { plays: [], newState: { ...prevState, alternateHead: keys.slice(0, 12) } };
   }
-
-  // Strategy 2: Top-Rebound & Tail-Shift Recovery (inspired by multi-scrobbler)
-  if (current.length >= 2 && previous.length >= 2 && current[0].id === previous[0].id) {
-    const curTail = current.slice(1);
-    const prevTail = previous.slice(1);
-    const tailShift = findShift(curTail, prevTail);
-
-    if (tailShift !== null && tailShift > 0) {
-      const interimPlays: DetectedPlay[] = [];
-      for (let i = 0; i < tailShift; i++) {
-        interimPlays.push({ track: curTail[i], kind: "top-rebound" as const });
-      }
-      interimPlays.push({ track: current[0], kind: "top-rebound" as const });
+  if (count === 0) {
+    // A -> B -> A can leave the head unchanged with B inserted just below it.
+    const tail = saved.length > 1 && keys[1] !== saved[0]
+      ? prefixLength(keys.slice(1), saved.slice(1), elapsedSeconds) : null;
+    if (tail && plausibleBatch(tail + 1, elapsedSeconds)) {
       return {
-        plays: interimPlays.reverse(),
-        newState: { stationaryIdle: false, handledCount: (prevState.handledCount ?? 1) + 1, position0ElapsedSec: 0 }
+        plays: tracks.slice(0, tail + 1).reverse().map(track => ({ track, kind: "top-rebound" })),
+        newState: { ...newState, handledCount: (prevState.handledCount ?? 1) + 1 },
       };
     }
-  }
-
-  // Strategy 3: Stationary Position 0 Guard
-  // When track 0 and the tail have not moved (user is listening mid-song or paused),
-  // return 0 plays. This prevents false double scrobbles when the user listens once and pauses.
-  if (current.length > 0 && previous.length > 0 && current[0].id === previous[0].id) {
     return {
       plays: [],
-      newState: {
-        stationaryIdle: true,
-        handledCount: prevState.handledCount ?? 1,
-        position0ElapsedSec: 0,
-      }
+      newState: { ...newState, stationaryIdle: true, handledCount: prevState.handledCount ?? 1 },
     };
   }
-
-  // Strategy 4: Fallback Position Tracking
-  const fallback = fallbackDetect(current, previous);
   return {
-    plays: fallback,
-    newState: { stationaryIdle: false, handledCount: 1, position0ElapsedSec: 0 }
+    plays: tracks.slice(0, count).reverse().map(track => ({
+      track, kind: saved.includes(trackKey(track)) ? "repeat" : "new",
+    })),
+    newState,
   };
-}
-
-/**
- * Find the smallest K such that current[K:] equals previous[:len(current)-K]
- */
-function findShift(
-  current: AppleTrack[],
-  previous: AppleTrack[]
-): number | null {
-  const curLen = current.length;
-  const prevLen = previous.length;
-
-  for (let k = 0; k < curLen; k++) {
-    const suffixLen = curLen - k;
-    if (suffixLen > prevLen) continue;
-
-    let match = true;
-    for (let i = 0; i < suffixLen; i++) {
-      if (current[k + i].id !== previous[i].id) {
-        match = false;
-        break;
-      }
-    }
-    if (match) return k;
-  }
-  return null;
-}
-
-/**
- * Position-tracking fallback for when position-shift fails.
- */
-function fallbackDetect(
-  current: AppleTrack[],
-  previous: AppleTrack[]
-): DetectedPlay[] {
-  const prevIndex = new Map<string, number>();
-  for (let i = 0; i < previous.length; i++) {
-    if (!prevIndex.has(previous[i].id)) {
-      prevIndex.set(previous[i].id, i);
-    }
-  }
-
-  const detected: DetectedPlay[] = [];
-
-  for (let newIdx = 0; newIdx < current.length; newIdx++) {
-    const track = current[newIdx];
-    const oldIdx = prevIndex.get(track.id);
-
-    if (oldIdx === undefined) {
-      detected.push({ track, kind: "new" });
-      continue;
-    }
-
-    let newAbove = 0;
-    for (let i = 0; i < newIdx; i++) {
-      if (!prevIndex.has(current[i].id)) newAbove++;
-    }
-
-    if (newIdx < oldIdx + newAbove) {
-      detected.push({ track, kind: "repeat" });
-    } else {
-      break;
-    }
-  }
-
-  return detected.reverse();
 }
