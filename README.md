@@ -105,7 +105,8 @@ aScrobble avoids all of that by running entirely on your own free Cloudflare inf
 ## Limitations
 
 - **Estimated Scrobble Times**: Apple Music API does not return playback timestamps, so scrobble times are estimated from track duration and polling intervals (expect a couple minutes of drift).
-- **Repeated Single Non-Library Track**: Replaying the exact same non-library song while it remains at position 0 may only record 1 play until another track plays.
+- **Consecutive plays** count once when the artist and title match. Apple Music doesn't tell the worker whether you resumed a paused song or immediately replayed it. Listening to another track in between lets the song count again.
+- **Incomplete history** can cause the worker to skip plays when it can't match the saved history or too many tracks appear at once.
 - **Token Expiry**: Apple Music web tokens expire ~every 6 months (re-authenticating in the app takes ~10 seconds).
 
 ---

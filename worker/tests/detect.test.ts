@@ -80,3 +80,9 @@ describe("detectPlays", () => {
     expect(plays.map((p) => p.track.id)).toEqual(["C", "B", "A"]);
   });
 });
+
+it("keeps the intervening song before a return to the same head", () => {
+  const previous = ["A", "C", "D"].map(track);
+  const current = ["A", "B", "C", "D"].map(track);
+  expect(detectPlays(current, previous).plays.map(p => p.track.id)).toEqual(["B", "A"]);
+});

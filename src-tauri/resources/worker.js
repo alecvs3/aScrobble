@@ -197,100 +197,56 @@ function newerThanCheckpoint(tracks, matchIndex, catalogOnly) {
 }
 
 // src/detect.ts
-function detectPlays(current, previous, _elapsedSeconds = 180, prevState = {}) {
-  if (previous.length === 0) {
-    const plays = [...current].reverse().map((track) => ({ track, kind: "new" }));
-    return {
-      plays,
-      newState: { stationaryIdle: false, handledCount: 1, position0ElapsedSec: 0 }
-    };
+function trackKey(track) {
+  return track.artist && track.name ? historyTrackKey(track.artist, track.name) : track.id;
+}
+function distinctVersions(tracks) {
+  return tracks.filter((track, i) => i === 0 || !!track.library === !!tracks[i - 1].library || trackKey(track) !== trackKey(tracks[i - 1]));
+}
+function plausibleBatch(count, elapsedSeconds) {
+  return count <= Math.max(5, 1 + Math.floor(elapsedSeconds / 30));
+}
+function prefixLength(current, previous, elapsed) {
+  const n = current.indexOf(previous[0]);
+  if (n < 0 || !plausibleBatch(n, elapsed)) return null;
+  if (n === 0) return 0;
+  const matches = (keys) => keys.slice(0, 5).every((key, i) => current[n + i] === key);
+  const moved = new Set(current.slice(0, n));
+  return matches(previous) || matches(previous.filter((key) => !moved.has(key))) ? n : null;
+}
+function detectPlays(current, previous, elapsedSeconds = 180, prevState = {}) {
+  const tracks = distinctVersions(current);
+  const keys = tracks.map(trackKey);
+  const saved = distinctVersions(previous).map(trackKey);
+  const newState = { stationaryIdle: false, handledCount: 1, position0ElapsedSec: 0 };
+  let count = saved.length ? prefixLength(keys, saved, elapsedSeconds) : tracks.length;
+  if (count === null && prevState.alternateHead) {
+    const added = prefixLength(keys, prevState.alternateHead, elapsedSeconds);
+    if (added && keys.slice(0, added).every((key) => !saved.includes(key))) count = added;
   }
-  const k = findShift(current, previous);
-  if (k !== null && k > 0) {
-    const newPlays = [];
-    for (let i = 0; i < k; i++) {
-      newPlays.push({ track: current[i], kind: "new" });
-    }
-    return {
-      plays: newPlays.reverse(),
-      newState: { stationaryIdle: false, handledCount: 1, position0ElapsedSec: 0 }
-    };
+  if (count === null) {
+    return { plays: [], newState: { ...prevState, alternateHead: keys.slice(0, 12) } };
   }
-  if (current.length >= 2 && previous.length >= 2 && current[0].id === previous[0].id) {
-    const curTail = current.slice(1);
-    const prevTail = previous.slice(1);
-    const tailShift = findShift(curTail, prevTail);
-    if (tailShift !== null && tailShift > 0) {
-      const interimPlays = [];
-      for (let i = 0; i < tailShift; i++) {
-        interimPlays.push({ track: curTail[i], kind: "top-rebound" });
-      }
-      interimPlays.push({ track: current[0], kind: "top-rebound" });
+  if (count === 0) {
+    const tail = saved.length > 1 && keys[1] !== saved[0] ? prefixLength(keys.slice(1), saved.slice(1), elapsedSeconds) : null;
+    if (tail && plausibleBatch(tail + 1, elapsedSeconds)) {
       return {
-        plays: interimPlays.reverse(),
-        newState: { stationaryIdle: false, handledCount: (prevState.handledCount ?? 1) + 1, position0ElapsedSec: 0 }
+        plays: tracks.slice(0, tail + 1).reverse().map((track) => ({ track, kind: "top-rebound" })),
+        newState: { ...newState, handledCount: (prevState.handledCount ?? 1) + 1 }
       };
     }
-  }
-  if (current.length > 0 && previous.length > 0 && current[0].id === previous[0].id) {
     return {
       plays: [],
-      newState: {
-        stationaryIdle: true,
-        handledCount: prevState.handledCount ?? 1,
-        position0ElapsedSec: 0
-      }
+      newState: { ...newState, stationaryIdle: true, handledCount: prevState.handledCount ?? 1 }
     };
   }
-  const fallback = fallbackDetect(current, previous);
   return {
-    plays: fallback,
-    newState: { stationaryIdle: false, handledCount: 1, position0ElapsedSec: 0 }
+    plays: tracks.slice(0, count).reverse().map((track) => ({
+      track,
+      kind: saved.includes(trackKey(track)) ? "repeat" : "new"
+    })),
+    newState
   };
-}
-function findShift(current, previous) {
-  const curLen = current.length;
-  const prevLen = previous.length;
-  for (let k = 0; k < curLen; k++) {
-    const suffixLen = curLen - k;
-    if (suffixLen > prevLen) continue;
-    let match = true;
-    for (let i = 0; i < suffixLen; i++) {
-      if (current[k + i].id !== previous[i].id) {
-        match = false;
-        break;
-      }
-    }
-    if (match) return k;
-  }
-  return null;
-}
-function fallbackDetect(current, previous) {
-  const prevIndex = /* @__PURE__ */ new Map();
-  for (let i = 0; i < previous.length; i++) {
-    if (!prevIndex.has(previous[i].id)) {
-      prevIndex.set(previous[i].id, i);
-    }
-  }
-  const detected = [];
-  for (let newIdx = 0; newIdx < current.length; newIdx++) {
-    const track = current[newIdx];
-    const oldIdx = prevIndex.get(track.id);
-    if (oldIdx === void 0) {
-      detected.push({ track, kind: "new" });
-      continue;
-    }
-    let newAbove = 0;
-    for (let i = 0; i < newIdx; i++) {
-      if (!prevIndex.has(current[i].id)) newAbove++;
-    }
-    if (newIdx < oldIdx + newAbove) {
-      detected.push({ track, kind: "repeat" });
-    } else {
-      break;
-    }
-  }
-  return detected.reverse();
 }
 
 // src/timestamps.ts
@@ -928,8 +884,22 @@ function toPayload(play) {
     duration_ms: play.track.duration_ms
   };
 }
+function skipResumes(ledger, plays) {
+  if (!plays.length) return plays;
+  const last = ledger.recent_scrobbles.reduce((latest, entry) => !latest || entry.timestamp_iso >= latest.timestamp_iso ? entry : latest, void 0);
+  let previous = last && historyTrackKey(last.artist, last.track);
+  return plays.filter(({ track }) => {
+    if (!track.artist || !track.name) return false;
+    const key = historyTrackKey(track.artist, track.name);
+    if (key === previous) return false;
+    previous = key;
+    return true;
+  });
+}
 async function stageHistoryRecovery(env, ledger, recovery, checkpoint, runTime, startedAt) {
-  const plays = (recovery.missing ?? []).filter((track) => track.artist && track.name).reverse().map((track) => ({ track, kind: "new" }));
+  const candidates = (recovery.missing ?? []).slice().reverse().map((track) => ({ track, kind: "new" }));
+  const plays = skipResumes(ledger, candidates);
+  ledger.alternate_head = void 0;
   ledger.previous_recent = recovery.snapshot;
   ledger.library_history_since_iso ??= runTime.toISOString();
   ledger.snapshot_poll_iso = runTime.toISOString();
@@ -947,6 +917,9 @@ async function stageHistoryRecovery(env, ledger, recovery, checkpoint, runTime, 
     addLogEntry(ledger, "history_recovery_complete", ledger.history_recovery_notice, "info");
   } else if (!checkpoint.capturedAt || startedAt - checkpoint.capturedAt.getTime() >= RECOVERY_WINDOW_MS) {
     ledger.history_recovery_notice = `Found ${plays.length} newer Apple Music entries. Their play dates are unavailable, and the checkpoint is outside Last.fm\u2019s backfill window or lacks a date. Normal scrobbling has resumed.`;
+    addLogEntry(ledger, "history_recovery_preview", ledger.history_recovery_notice, "warn");
+  } else if (!plausibleBatch(plays.length, (startedAt - checkpoint.capturedAt.getTime()) / 1e3)) {
+    ledger.history_recovery_notice = `Skipped ${plays.length} Apple Music entries because they exceed the elapsed time since the checkpoint.`;
     addLogEntry(ledger, "history_recovery_preview", ledger.history_recovery_notice, "warn");
   } else if (checkpoint.identity === "track-metadata") {
     ledger.history_recovery_notice = `Found ${plays.length} newer Apple Music entries by matching the scrobble log. The original Apple Music checkpoint is missing. Normal scrobbling has resumed.`;
@@ -1213,6 +1186,7 @@ async function pollAndScrobble(env, isManual = false) {
   }
   const elapsedSeconds = lastRunTime ? Math.max(0, Math.round((startedAt - lastRunTime.getTime()) / 1e3)) : 180;
   const prevState = {
+    alternateHead: ledger.alternate_head,
     stationaryIdle: ledger.stationary_idle ?? false,
     handledCount: ledger.handled_count ?? 1,
     position0ElapsedSec: ledger.position0_elapsed_sec ?? 0
@@ -1224,12 +1198,22 @@ async function pollAndScrobble(env, isManual = false) {
   }
   const comparable = upgradingSnapshot ? current.filter((track) => !track.library) : current;
   const detection = detectPlays(comparable, ledger.previous_recent, elapsedSeconds, prevState);
+  const alternate = detection.newState.alternateHead;
+  if (alternate) {
+    if (alternate[0] !== ledger.alternate_head?.[0]) {
+      ledger.alternate_head = alternate;
+      addLogEntry(ledger, "history_guard", "Apple Music history changed without a reliable overlap. Keeping the last good snapshot.", "warn");
+      await saveLedger(env.ASCROBBLE_STATE, ledger);
+    }
+    return noPlays(startedAt);
+  }
+  ledger.alternate_head = void 0;
   const plays = detection.plays;
   ledger.stationary_idle = detection.newState.stationaryIdle;
   ledger.handled_count = detection.newState.handledCount;
   ledger.position0_elapsed_sec = detection.newState.position0ElapsedSec;
   pruneDedup(ledger, startedAt);
-  const deduped = plays.filter((p) => {
+  const candidates = plays.filter((p) => {
     const trackId = p.track.id;
     if (!trackId) return true;
     if (isDuplicate(ledger, trackId, startedAt)) {
@@ -1239,6 +1223,7 @@ async function pollAndScrobble(env, isManual = false) {
     }
     return true;
   });
+  const deduped = skipResumes(ledger, candidates);
   if (deduped.length === 0) {
     console.log("No new plays");
     ledger.previous_recent = current;
@@ -1246,7 +1231,7 @@ async function pollAndScrobble(env, isManual = false) {
     const topTrackName = current[0]?.name ?? "None";
     addLogEntry(ledger, "poll_idle", `Checked ${current.length} Apple tracks \u2014 0 new plays. Latest track in history: "${topTrackName}"`, "info");
     const lastSaveTime = ledger.last_save_iso ? new Date(ledger.last_save_iso).getTime() : 0;
-    const shouldSave = upgradingSnapshot || !ledger.last_save_iso || startedAt - lastSaveTime >= 5 * 60 * 1e3;
+    const shouldSave = plays.length > 0 || !!prevState.alternateHead || upgradingSnapshot || !ledger.last_save_iso || startedAt - lastSaveTime >= 5 * 60 * 1e3;
     if (shouldSave) {
       ledger.last_save_iso = runTime.toISOString();
       await saveLedger(env.ASCROBBLE_STATE, ledger);
@@ -1464,6 +1449,7 @@ async function clearCache(env, opts = {}) {
   const ledger = await loadLedger(env.ASCROBBLE_STATE);
   if (opts.clear_snapshot !== false) {
     ledger.previous_recent = [];
+    ledger.alternate_head = void 0;
     ledger.snapshot_poll_iso = void 0;
     ledger.apple_history_interrupted = false;
     ledger.pending_history_recovery = void 0;

@@ -40,6 +40,8 @@ export interface LedgerData {
   version: 1;
   last_run_iso: string | null;
   previous_recent: AppleTrack[];
+  /** Tentative history while Apple omits the last good checkpoint. */
+  alternate_head?: string[];
   recent_scrobbles: RecentScrobble[];
   stats: {
     total_scrobbled: number;
